@@ -44,7 +44,7 @@
             android:layout_height="72dp"
             android:layout_gravity="center"
             android:background="@android:color/transparent"
-            android:contentDescription="Play pause"
+            android:contentDescription="@string/playback_notification_pause"
             android:src="@drawable/ic_pause"
             android:tint="@android:color/white" />
 
@@ -218,8 +218,8 @@
     <ProgressBar
         android:id="@+id/loadingSpinner"
         style="?android:attr/progressBarStyleLarge"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
+        android:layout_width="72dp"
+        android:layout_height="72dp"
         android:layout_gravity="center"
         android:indeterminate="true"
         android:indeterminateTint="?attr/colorControlActivated"
@@ -231,6 +231,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
+        android:layout_marginBottom="72dp"
         android:background="#66000000"
         android:paddingHorizontal="12dp"
         android:paddingVertical="8dp"

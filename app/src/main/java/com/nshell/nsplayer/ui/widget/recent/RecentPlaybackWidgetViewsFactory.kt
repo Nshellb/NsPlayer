@@ -60,7 +60,7 @@ class RecentPlaybackWidgetViewsFactory(
     private fun buildSubtitle(item: RecentPlaybackStore.Item): String {
         val position = item.positionMs.coerceAtLeast(0L)
         val duration = item.durationMs.coerceAtLeast(0L)
-        if (position <= 0L && duration <= 0L) {
+        if (position <= 0L) {
             return context.getString(R.string.widget_recent_subtitle_recent)
         }
         return if (duration > 0L) {

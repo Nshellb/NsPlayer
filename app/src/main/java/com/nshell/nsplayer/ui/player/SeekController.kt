@@ -19,8 +19,7 @@ internal data class PlaybackSnapshot(
     val mediaItemIndex: Int,
     val positionMs: Long,
     val durationMs: Long?,
-    val isReady: Boolean,
-    val isLoading: Boolean
+    val isReady: Boolean
 )
 
 internal data class SeekCommand(
@@ -44,7 +43,10 @@ internal class SeekController(
         data class Previewing(
             val sessionId: Long,
             val mediaItemIndex: Int,
-            val positionMs: Long
+            val source: SeekSource,
+            val startPositionMs: Long,
+            val targetMs: Long? = null,
+            val lastDispatchedMs: Long? = null
         ) : State
 
         data class Pending(
@@ -54,41 +56,69 @@ internal class SeekController(
             val source: SeekSource,
             val targetMs: Long,
             val requestedAtMs: Long,
-            val discontinuityReceived: Boolean
+            val discontinuityReceived: Boolean,
+            val fallbackChecked: Boolean = false
         ) : State
     }
 
     private var state: State = State.Idle
     private var nextRequestId = 0L
 
-    fun startPreview(snapshot: PlaybackSnapshot): SeekUiState {
+    fun startPreview(source: SeekSource, snapshot: PlaybackSnapshot): Long {
+        val startPositionMs = interactivePosition(snapshot)
         state = State.Previewing(
             sessionId = snapshot.sessionId,
             mediaItemIndex = snapshot.mediaItemIndex,
-            positionMs = interactivePosition(snapshot)
+            source = source,
+            startPositionMs = startPositionMs
         )
-        return uiState(snapshot)
+        return startPositionMs
     }
 
     fun updatePreview(targetMs: Long, snapshot: PlaybackSnapshot): SeekUiState {
-        if (!matchesSession(state, snapshot)) {
-            startPreview(snapshot)
+        // A late MOVE must never start a new gesture after a cancellation or item change.
+        val preview = state as? State.Previewing ?: return uiState(snapshot)
+        if (!matchesSession(preview, snapshot)) {
+            state = State.Idle
+        } else {
+            val target = clamp(targetMs, snapshot.durationMs)
+            if (target != preview.targetMs) state = preview.copy(targetMs = target)
         }
-        state = State.Previewing(
-            sessionId = snapshot.sessionId,
-            mediaItemIndex = snapshot.mediaItemIndex,
-            positionMs = clamp(targetMs, snapshot.durationMs)
-        )
         return uiState(snapshot)
     }
 
-    fun commitPreview(source: SeekSource, snapshot: PlaybackSnapshot): SeekCommand? {
+    // Read the latest input at frame time. Intermediate positions never reach the player.
+    fun takePreviewTarget(snapshot: PlaybackSnapshot): Long? {
         val preview = state as? State.Previewing ?: return null
         if (!matchesSession(preview, snapshot)) {
             state = State.Idle
             return null
         }
-        return beginPending(preview.positionMs, source, snapshot)
+        val target = preview.targetMs ?: return null
+        if (target == (preview.lastDispatchedMs ?: preview.startPositionMs)) return null
+        state = preview.copy(lastDispatchedMs = target)
+        return target
+    }
+
+    fun finishPreview(snapshot: PlaybackSnapshot, canceled: Boolean): SeekCommand? {
+        val preview = state as? State.Previewing ?: return null
+        state = State.Idle
+        if (!matchesSession(preview, snapshot) || preview.targetMs == null) return null
+        if (canceled && preview.lastDispatchedMs == null) return null
+        val target = if (canceled) preview.startPositionMs else preview.targetMs
+        return beginPending(clamp(target, snapshot.durationMs), preview.source, snapshot)
+    }
+
+    fun positionForSave(snapshot: PlaybackSnapshot): Long =
+        positionForSave(snapshot.sessionId, snapshot.mediaItemIndex, snapshot.positionMs)
+
+    fun positionForSave(sessionId: Long, mediaItemIndex: Int, positionMs: Long): Long {
+        val preview = state as? State.Previewing
+        return if (preview != null && preview.sessionId == sessionId && preview.mediaItemIndex == mediaItemIndex) {
+            preview.startPositionMs
+        } else {
+            positionMs
+        }
     }
 
     fun seekTo(targetMs: Long, source: SeekSource, snapshot: PlaybackSnapshot): SeekCommand {
@@ -124,9 +154,21 @@ internal class SeekController(
 
     fun isSeeking(): Boolean = state is State.Pending
 
+    fun nextCheckDelayMs(): Long? {
+        val pending = state as? State.Pending ?: return null
+        val deadline = if (pending.discontinuityReceived || pending.fallbackChecked) {
+            PENDING_TIMEOUT_MS
+        } else {
+            APPLY_FALLBACK_MS
+        }
+        return (deadline - (clock() - pending.requestedAtMs)).coerceAtLeast(0L)
+    }
+
     fun interactivePosition(snapshot: PlaybackSnapshot): Long {
         return when (val current = state) {
-            is State.Previewing -> if (matchesSession(current, snapshot)) current.positionMs else snapshot.positionMs
+            is State.Previewing -> if (matchesSession(current, snapshot)) {
+                current.targetMs ?: current.startPositionMs
+            } else snapshot.positionMs
             is State.Pending -> if (matchesSession(current, snapshot)) current.targetMs else snapshot.positionMs
             State.Idle -> snapshot.positionMs
         }.coerceAtLeast(0L)
@@ -170,11 +212,12 @@ internal class SeekController(
             EXACT_SETTLE_TOLERANCE_MS
         }
         val positionSettled = abs(snapshot.positionMs - pending.targetMs) <= toleranceMs
-        val timedOut = clock() - pending.requestedAtMs >= PENDING_TIMEOUT_MS
-        val applied = pending.discontinuityReceived ||
-            (clock() - pending.requestedAtMs >= APPLY_FALLBACK_MS && positionSettled)
-        if ((applied && snapshot.isReady && !snapshot.isLoading) || timedOut) {
+        val elapsed = clock() - pending.requestedAtMs
+        val applied = pending.discontinuityReceived || (elapsed >= APPLY_FALLBACK_MS && positionSettled)
+        if ((applied && snapshot.isReady) || elapsed >= PENDING_TIMEOUT_MS) {
             state = State.Idle
+        } else if (elapsed >= APPLY_FALLBACK_MS && !pending.fallbackChecked) {
+            state = pending.copy(fallbackChecked = true)
         }
     }
 

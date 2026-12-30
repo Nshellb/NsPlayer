@@ -200,4 +200,7 @@
     <string name="playback_notification_paused">Paused</string>
     <string name="playback_notification_play">Play</string>
     <string name="playback_notification_pause">Pause</string>
+    <string name="playback_ended">Playback ended</string>
+    <string name="playback_replay">Replay</string>
+    <string name="playback_retry">Retry</string>
 </resources>

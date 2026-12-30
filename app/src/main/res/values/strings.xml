@@ -200,4 +200,7 @@
     <string name="playback_notification_paused">일시정지</string>
     <string name="playback_notification_play">재생</string>
     <string name="playback_notification_pause">일시정지</string>
+    <string name="playback_ended">재생 종료</string>
+    <string name="playback_replay">다시 재생</string>
+    <string name="playback_retry">다시 시도</string>
 </resources>

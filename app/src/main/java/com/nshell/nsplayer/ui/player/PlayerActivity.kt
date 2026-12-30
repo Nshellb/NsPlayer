@@ -46,7 +46,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
-import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.session.MediaSession
@@ -54,10 +55,13 @@ import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.ui.PlayerView
 import java.util.Locale
 
+@androidx.annotation.OptIn(UnstableApi::class)
 class PlayerActivity : BaseActivity() {
     private lateinit var playerView: PlayerView
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var playbackIntents: PlaybackIntents? = null
+    private var postedNotification: PlaybackNotificationState? = null
     private lateinit var overlayContainer: View
     private lateinit var topBar: View
     private lateinit var bottomBar: View
@@ -81,18 +85,31 @@ class PlayerActivity : BaseActivity() {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val seekController = SeekController { android.os.SystemClock.elapsedRealtime() }
+    private var previewFramePosted = false
+    private val previewFrame = Runnable {
+        previewFramePosted = false
+        val activePlayer = player ?: return@Runnable
+        if (!activePlayer.isScrubbingModeEnabled) return@Runnable
+        val target = seekController.takePreviewTarget(activePlayer.toPlaybackSnapshot()) ?: return@Runnable
+        activePlayer.seekTo(target)
+    }
     private lateinit var subtitleCoordinator: SubtitleCoordinator
-    private val progressUpdater = object : Runnable {
-        override fun run() {
-            val activePlayer = player
-            if (activePlayer != null) {
-                val seekUi = seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
-                if (overlayContainer.visibility == View.VISIBLE && !isInPictureInPictureMode) {
-                    updateProgress(seekUi.displayedPositionMs, activePlayer.duration)
-                }
-            }
-            uiHandler.postDelayed(this, UI_UPDATE_INTERVAL_MS)
-        }
+    private var subtitleRefreshPending = false
+    private var subtitleRefreshPosted = false
+    private val refreshSubtitle = Runnable {
+        subtitleRefreshPosted = false
+        refreshCurrentSubtitle()
+    }
+    private var progressPosted = false
+    private val progressUpdater = Runnable {
+        progressPosted = false
+        syncProgress()
+    }
+    private val checkPendingSeek = Runnable {
+        val activePlayer = player ?: return@Runnable
+        if (!seekController.isSeeking()) return@Runnable
+        seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
+        updatePlaybackUi()
     }
     private var isOverlayHiding = false
     private val hideOverlayRunnable = Runnable { hideOverlay(animate = false) }
@@ -105,7 +122,8 @@ class PlayerActivity : BaseActivity() {
 
     private lateinit var gestureDetector: GestureDetector
     private var swipeThresholdPx = 0f
-    private var isAdjusting = false
+    private var swipeTarget: View? = null
+    private var swipePointerId = MotionEvent.INVALID_POINTER_ID
     private var swipeMode = SwipeMode.NONE
     private var startX = 0f
     private var startY = 0f
@@ -113,6 +131,7 @@ class PlayerActivity : BaseActivity() {
     private var startBrightness = -1f
     private var startVolume = 0
     private var swipeSeekStartPositionMs = 0L
+    private var swipeMsPerPixel = 0.0
     private var maxVolume = 0
     private var audioManager: AudioManager? = null
     private lateinit var videoUri: Uri
@@ -138,11 +157,15 @@ class PlayerActivity : BaseActivity() {
     private var playbackSpeed = 1.0f
     private var repeatMode = Player.REPEAT_MODE_OFF
     private var shuffleEnabled = false
-    private var pendingResumePrompt = false
+    private var pendingResumePrompt: Uri? = null
+    private var resumeAnchorMs = 0L
+    private var recordStartWhenReady = false
+    private var currentDurationMs = 0L
+    private var stoppedPlayback: StoppedPlayback? = null
     private var pendingLoadingSpinner = false
     private var playbackSessionId = 1L
     private var replacingSubtitleItem = false
-    private var renderedIsPlaying: Boolean? = null
+    private var renderedPlaybackAction: PlaybackAction? = null
     private var renderedPositionSeconds = Long.MIN_VALUE
     private var renderedDurationSeconds = Long.MIN_VALUE
 
@@ -160,6 +183,7 @@ class PlayerActivity : BaseActivity() {
                 // Ignore if persistable permission is not granted.
             }
             val selectionRevision = ++subtitleSelectionRevision
+            cancelSubtitleRefresh()
             val targetVideo = videoUri
             // A document URI can end in an opaque ID. Only attach immediately
             // when its last segment actually identifies a subtitle format.
@@ -263,42 +287,61 @@ class PlayerActivity : BaseActivity() {
         shuffleButton.setOnClickListener { toggleShuffleMode() }
         resumeButton.setOnClickListener { restartFromBeginning() }
 
+        // A second finger on the bar must not take over a swipe already in progress.
+        var ignoreBarTouch = false
+        seekBar.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                ignoreBarTouch = swipeTarget != null
+            }
+            if (ignoreBarTouch) return@setOnTouchListener true
+            // Android calls onStopTrackingTouch for both UP and CANCEL.
+            if (event.actionMasked == MotionEvent.ACTION_CANCEL && player?.isScrubbingModeEnabled == true) {
+                finishTouchPreview(canceled = true)
+                showOverlay()
+            }
+            false
+        }
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            private var trackingTouch = false
+
             override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    player?.let { activePlayer ->
-                        val seekUi = seekController.updatePreview(
-                            progress.toLong(),
-                            activePlayer.toPlaybackSnapshot()
-                        )
-                        updateProgress(seekUi.displayedPositionMs, activePlayer.duration)
-                    }
+                if (!fromUser) return
+                val activePlayer = player ?: return
+                if (!trackingTouch) {
+                    // Keyboard and accessibility changes have no touch callbacks.
+                    requestSeek(progress.toLong(), SeekSource.SEEK_BAR)
+                    return
                 }
+                updateTouchPreview(activePlayer, progress.toLong())
             }
 
             override fun onStartTrackingTouch(bar: SeekBar) {
-                player?.let { seekController.startPreview(it.toPlaybackSnapshot()) }
+                trackingTouch = true
+                val trackWidthPx = (bar.width - bar.paddingLeft - bar.paddingRight).coerceAtLeast(1)
+                startTouchPreview(SeekSource.SEEK_BAR, trackWidthPx)
             }
 
             override fun onStopTrackingTouch(bar: SeekBar) {
-                val activePlayer = player
-                if (activePlayer != null) {
-                    seekController.updatePreview(bar.progress.toLong(), activePlayer.toPlaybackSnapshot())
-                    seekController.commitPreview(SeekSource.SEEK_BAR, activePlayer.toPlaybackSnapshot())
-                        ?.let(::dispatchSeek)
-                }
-                scheduleOverlayHide()
+                trackingTouch = false
+                if (player?.isScrubbingModeEnabled != true) return
+                finishTouchPreview(canceled = false)
+                showOverlay()
             }
         })
 
         val root = findViewById<View>(R.id.playerRoot)
         val touchListener = View.OnTouchListener { v, event ->
-            if (isTouchOnControls(event)) {
-                return@OnTouchListener false
+            // Decide ownership only on DOWN. The finger may finish over the controls.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                if (isTouchOnControls(event) || player?.isScrubbingModeEnabled == true) {
+                    return@OnTouchListener false
+                }
+                swipeTarget = v
             }
-            val handled = gestureDetector.onTouchEvent(event)
+            if (swipeTarget !== v) return@OnTouchListener false
+            gestureDetector.onTouchEvent(event)
             handleSwipeAdjustments(event, v.width, v.height)
-            handled || isAdjusting
+            true
         }
         root.setOnTouchListener(touchListener)
         playerView.setOnTouchListener(touchListener)
@@ -336,8 +379,7 @@ class PlayerActivity : BaseActivity() {
         super.onStart()
         initializePlayer()
         updatePictureInPictureParams()
-        uiHandler.post(progressUpdater)
-        scheduleOverlayHide()
+        showOverlay()
     }
 
     override fun onResume() {
@@ -354,16 +396,24 @@ class PlayerActivity : BaseActivity() {
 
     override fun onStop() {
         super.onStop()
-        uiHandler.removeCallbacks(progressUpdater)
+        cancelSubtitleRefresh()
+        player?.let { activePlayer ->
+            val position = saveCurrentPlayback(activePlayer)
+            stoppedPlayback = StoppedPlayback(
+                positionMs = position,
+                playWhenReady = activePlayer.playWhenReady && activePlayer.playbackState != Player.STATE_ENDED,
+                resumeAnchorMs = resumeAnchorMs
+            )
+        }
+        dismissResumePrompt()
+        cancelSeeking()
+        stopProgressUpdates()
         uiHandler.removeCallbacks(hideOverlayRunnable)
         overlayContainer.animate().cancel()
         uiHandler.removeCallbacks(hideGestureTextRunnable)
-        uiHandler.removeCallbacks(hideResumeButtonRunnable)
         uiHandler.removeCallbacks(showLoadingSpinnerRunnable)
         pendingLoadingSpinner = false
         loadingSpinner.visibility = View.GONE
-        saveRecentPlaybackSnapshot()
-        saveResumePosition()
         releasePlayer()
     }
 
@@ -390,6 +440,10 @@ class PlayerActivity : BaseActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
+            if (swipeMode == SwipeMode.HORIZONTAL || player?.isScrubbingModeEnabled == true) {
+                finishTouchPreview(canceled = false)
+            }
+            resetSwipe()
             hideOverlay(animate = false)
             resumeButton.visibility = View.GONE
         } else {
@@ -415,43 +469,60 @@ class PlayerActivity : BaseActivity() {
         if (player != null || playlistEntries.isEmpty()) {
             return
         }
-        val loadControl = DefaultLoadControl.Builder()
-            .setBackBuffer(SEEK_BACK_BUFFER_MS, true)
-            .setBufferDurationsMs(
-                DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-                BUFFER_FOR_PLAYBACK_AFTER_SEEK_MS,
-                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-            )
-            .build()
         player = ExoPlayer.Builder(this)
-            .setLoadControl(loadControl)
+            .setLoadControl(createPlaybackLoadControl())
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .build()
         mediaSession = player?.let { activePlayer ->
             MediaSession.Builder(this, activePlayer)
-                .setSessionActivity(createPlayerPendingIntent())
+                .setSessionActivity(createPlaybackIntents().open)
                 .build()
         }
         playerView.player = player
         player?.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                player?.let { seekController.onPlayerProgress(it.toPlaybackSnapshot()) }
-                updatePlaybackUi()
-            }
-
-            override fun onIsLoadingChanged(isLoading: Boolean) {
-                player?.let { seekController.onPlayerProgress(it.toPlaybackSnapshot()) }
-                updatePlaybackUi()
+            override fun onEvents(player: Player, events: Player.Events) {
+                val activePlayer = this@PlayerActivity.player ?: return
+                if (player !== activePlayer) return
+                if (events.contains(Player.EVENT_TIMELINE_CHANGED) || recordStartWhenReady) {
+                    activePlayer.duration.takeIf { it > 0L }?.let { currentDurationMs = it }
+                }
+                if (recordStartWhenReady && player.playbackState == Player.STATE_READY &&
+                    !activePlayer.isScrubbingModeEnabled
+                ) {
+                    recordStartWhenReady = false
+                    recordRecentPlayback(videoUri, titleText.text.toString(), player.currentPosition, currentDurationMs)
+                    maybeShowResumePrompt()
+                }
+                // While buffering, playWhenReady can change without isPlaying changing.
+                val controlsChanged = events.containsAny(
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
+                    Player.EVENT_PLAYBACK_SUPPRESSION_REASON_CHANGED,
+                    Player.EVENT_PLAYER_ERROR,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION
+                )
+                if (controlsChanged) updatePlaybackControls()
+                val progressChanged = events.containsAny(
+                    Player.EVENT_POSITION_DISCONTINUITY,
+                    Player.EVENT_IS_PLAYING_CHANGED
+                )
+                if (controlsChanged || progressChanged) {
+                    updatePlaybackUi()
+                } else if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) {
+                    syncProgress()
+                }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 val activePlayer = player ?: return
-                val seekUi = seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
-                updatePlaybackUi()
-                if (state == Player.STATE_READY) {
-                    updateProgress(seekUi.displayedPositionMs, activePlayer.duration)
-                    maybeShowResumePrompt()
+                if (state == Player.STATE_ENDED && seekController.isSeeking()) {
+                    seekController.cancel()
+                }
+                if (seekController.isSeeking()) {
+                    seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
+                }
+                if (state == Player.STATE_ENDED && !activePlayer.isScrubbingModeEnabled && !replacingSubtitleItem) {
+                    markCompleted()
                 }
             }
 
@@ -461,18 +532,22 @@ class PlayerActivity : BaseActivity() {
                 reason: Int
             ) {
                 val activePlayer = player ?: return
-                if (reason != Player.DISCONTINUITY_REASON_SEEK) {
+                if (replacingSubtitleItem || reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex) {
+                    // The player's getters already refer to the destination at this point.
+                    saveDepartingItem(oldPosition)
                     return
                 }
-                val seekUi = seekController.onPositionDiscontinuity(activePlayer.toPlaybackSnapshot())
-                updateProgress(seekUi.displayedPositionMs, activePlayer.duration)
-                updatePlaybackUi()
+                if (seekController.isSeeking()) {
+                    seekController.onPositionDiscontinuity(activePlayer.toPlaybackSnapshot())
+                }
             }
 
             override fun onRenderedFirstFrame() {
                 val activePlayer = player ?: return
+                if (!seekController.isSeeking()) return
                 seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
-                updatePlaybackUi()
+                if (!seekController.isSeeking()) updatePlaybackUi()
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -483,15 +558,31 @@ class PlayerActivity : BaseActivity() {
                 if (replacingSubtitleItem) {
                     return
                 }
+                cancelSubtitleRefresh()
                 val activePlayer = player ?: return
+                if (activePlayer.isScrubbingModeEnabled || swipeTarget != null) cancelSeeking()
                 val index = activePlayer.currentMediaItemIndex
                 if (index < 0 || index >= playlistEntries.size) {
                     return
                 }
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                ) {
+                    markCompleted()
+                }
                 seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
                 playlistIndex = index
                 val entry = playlistEntries[index]
+                currentDurationMs = activePlayer.duration.coerceAtLeast(0L)
+                recordStartWhenReady = true
+                resumeAnchorMs = if (pendingResumePrompt == entry.uri) {
+                    subtitlePreferences.getLong(resumePositionKey(entry.uri), 0L)
+                } else {
+                    dismissResumePrompt()
+                    0L
+                }
                 if (entry.uri != videoUri) {
+                    subtitleSelectionRevision++
                     videoUri = entry.uri
                     titleText.text = entry.title
                     selectedSubtitle = null
@@ -499,45 +590,32 @@ class PlayerActivity : BaseActivity() {
                     loadSubtitlePreferences()
                     autoSelectSubtitleIfAvailable()
                     applySubtitleEnabled(subtitleEnabled)
-                    val session = playbackSessionId
-                    // Run after listener dispatch so replacement callbacks cannot re-enter this transition.
-                    uiHandler.post {
-                        if (player === activePlayer && playbackSessionId == session &&
-                            activePlayer.currentMediaItemIndex == index && videoUri == entry.uri
-                        ) {
-                            attachResolvedSubtitleToCurrentItem()
-                        }
-                    }
                 }
+                requestSubtitleRefresh()
                 requestNearbySubtitleCandidates()
-                recordRecentPlayback(entry.uri, entry.title, 0L, 0L)
                 updateNavigationButtons()
-                updatePlaybackNotification()
             }
 
             override fun onPlayerErrorChanged(error: PlaybackException?) {
                 if (error != null) {
-                    seekController.cancel()
+                    cancelSubtitleRefresh()
+                    cancelSeeking()
                 }
-                updatePlaybackUi(error)
             }
         })
 
-        val resumePosition = resolveResumePosition()
+        val stopped = stoppedPlayback
+        stoppedPlayback = null
+        val resumePosition = stopped?.positionMs ?: resolveResumePosition(videoUri)
         val items = buildMediaItems()
         val startIndex = playlistIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-        if (resumePosition > 0L) {
-            player?.setMediaItems(items, startIndex, resumePosition)
-        } else {
-            player?.setMediaItems(items, startIndex, 0L)
-        }
+        player?.setMediaItems(items, startIndex, resumePosition)
+        if (stopped != null) resumeAnchorMs = stopped.resumeAnchorMs
         player?.prepare()
         applySubtitleEnabled(subtitleEnabled)
         applyPlaybackOptions()
         applyPlaybackSpeed()
-        player?.play()
-        updatePlaybackNotification()
-        updatePlayPauseIcon(true)
+        player?.playWhenReady = stopped?.playWhenReady ?: true
         updateNavigationButtons()
         updatePictureInPictureParams()
     }
@@ -548,17 +626,16 @@ class PlayerActivity : BaseActivity() {
             return
         }
         if (::videoUri.isInitialized) {
-            saveRecentPlaybackSnapshot()
-            saveResumePosition()
+            player?.let { saveCurrentPlayback(it) }
         }
         setIntent(newIntent)
         if (!loadPlaylistFromIntent()) {
             return
         }
+        cancelSubtitleRefresh()
+        subtitleSelectionRevision++
         titleText.text = playlistEntries.getOrNull(playlistIndex)?.title ?: titleText.text
-        pendingResumePrompt = false
-        uiHandler.removeCallbacks(hideResumeButtonRunnable)
-        resumeButton.visibility = View.GONE
+        stoppedPlayback = null
         subtitleCoordinator.clearPrepared()
         subtitleCoordinator.resetDiscovery()
         selectedSubtitle = null
@@ -576,23 +653,17 @@ class PlayerActivity : BaseActivity() {
 
         val activePlayer = player ?: return
         playbackSessionId++
-        seekController.cancel()
-        val resumePosition = resolveResumePosition()
+        mediaSession?.setSessionActivity(createPlaybackIntents().open)
+        cancelSeeking()
+        val resumePosition = resolveResumePosition(videoUri)
         val items = buildMediaItems()
         val startIndex = playlistIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-        if (resumePosition > 0L) {
-            activePlayer.setMediaItems(items, startIndex, resumePosition)
-        } else {
-            activePlayer.setMediaItems(items, startIndex, 0L)
-        }
+        activePlayer.setMediaItems(items, startIndex, resumePosition)
         activePlayer.prepare()
         applySubtitleEnabled(subtitleEnabled)
         applyPlaybackOptions()
         applyPlaybackSpeed()
         activePlayer.play()
-        updatePlaybackNotification()
-        updatePlayPauseIcon(true)
-        updatePlaybackUi()
         updatePictureInPictureParams()
     }
 
@@ -641,11 +712,11 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun releasePlayer() {
-        seekController.cancel()
         cancelPlaybackNotification()
         playerView.player = null
         mediaSession?.release()
         mediaSession = null
+        playbackIntents = null
         player?.release()
         player = null
     }
@@ -660,51 +731,58 @@ class PlayerActivity : BaseActivity() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun updatePlaybackNotification() {
+    private fun updatePlaybackControls() {
         val activePlayer = player ?: return
+        val action = activePlayer.playbackAction()
+        // Preview seeks change buffering state repeatedly without changing the button.
+        if (activePlayer.isScrubbingModeEnabled && renderedPlaybackAction == action) return
+        if (renderedPlaybackAction != action) {
+            renderedPlaybackAction = action
+            playPauseButton.setImageResource(action.icon)
+            playPauseButton.contentDescription = getString(action.label)
+        }
         val activeSession = mediaSession ?: return
-        val contentIntent = createPlayerPendingIntent()
+        val intents = playbackIntents ?: return
         val title = playlistEntries.getOrNull(playlistIndex)?.title
             ?.takeIf { it.isNotBlank() }
             ?: titleText.text?.toString()?.takeIf { it.isNotBlank() }
             ?: getString(R.string.app_name)
-        val stateText = getString(
-            if (activePlayer.isPlaying) {
-                R.string.playback_notification_playing
+        val stateText = when (action) {
+            PlaybackAction.RETRY -> R.string.playback_error
+            PlaybackAction.REPLAY -> R.string.playback_ended
+            PlaybackAction.PLAY -> R.string.playback_notification_paused
+            PlaybackAction.PAUSE -> if (activePlayer.playbackState == Player.STATE_BUFFERING) {
+                R.string.status_loading
             } else {
-                R.string.playback_notification_paused
+                R.string.playback_notification_playing
             }
-        )
+        }
+        val state = PlaybackNotificationState(playlistIndex, title, action, stateText)
+        if (state == postedNotification) return
         val notification = NotificationCompat.Builder(this, PLAYBACK_NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_video)
             .setContentTitle(title)
-            .setContentText(stateText)
-            .setContentIntent(contentIntent)
+            .setContentText(getString(stateText))
+            .setContentIntent(intents.open)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(activePlayer.isPlaying)
+            .setOngoing(action == PlaybackAction.PAUSE)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .addAction(
                 R.drawable.ic_prev,
                 getString(R.string.playback_previous),
-                createPlayerPendingIntent(1, MEDIA_CONTROL_PREVIOUS)
+                intents.previous
             )
             .addAction(
-                if (activePlayer.isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
-                getString(
-                    if (activePlayer.isPlaying) {
-                        R.string.playback_notification_pause
-                    } else {
-                        R.string.playback_notification_play
-                    }
-                ),
-                createPlayerPendingIntent(2, MEDIA_CONTROL_PLAY_PAUSE)
+                action.icon,
+                getString(action.label),
+                intents.toggle
             )
             .addAction(
                 R.drawable.ic_next,
                 getString(R.string.playback_next),
-                createPlayerPendingIntent(3, MEDIA_CONTROL_NEXT)
+                intents.next
             )
             .setStyle(
                 MediaStyleNotificationHelper.MediaStyle(activeSession)
@@ -713,9 +791,35 @@ class PlayerActivity : BaseActivity() {
             .build()
         try {
             NotificationManagerCompat.from(this).notify(PLAYBACK_NOTIFICATION_ID, notification)
+            postedNotification = state
         } catch (_: SecurityException) {
             // Notification permission can change while the player is active.
         }
+    }
+
+    private data class PlaybackNotificationState(
+        val itemIndex: Int,
+        val title: String,
+        val action: PlaybackAction,
+        val stateText: Int
+    )
+
+    private data class PlaybackIntents(
+        val open: PendingIntent,
+        val previous: PendingIntent,
+        val toggle: PendingIntent,
+        val next: PendingIntent
+    )
+
+    // The launch intent can include the entire playlist. Refresh it only when its owner changes.
+    private fun createPlaybackIntents(): PlaybackIntents {
+        postedNotification = null
+        return PlaybackIntents(
+            open = createPlayerPendingIntent(),
+            previous = createPlayerPendingIntent(1, MEDIA_CONTROL_PREVIOUS),
+            toggle = createPlayerPendingIntent(2, MEDIA_CONTROL_PLAY_PAUSE),
+            next = createPlayerPendingIntent(3, MEDIA_CONTROL_NEXT)
+        ).also { playbackIntents = it }
     }
 
     private fun createPlayerPendingIntent(
@@ -741,50 +845,47 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun cancelPlaybackNotification() {
+        postedNotification = null
         NotificationManagerCompat.from(this).cancel(PLAYBACK_NOTIFICATION_ID)
     }
 
-    private fun togglePlayback() {
+    private enum class PlaybackAction(val icon: Int, val label: Int) {
+        PLAY(R.drawable.ic_play, R.string.playback_notification_play),
+        PAUSE(R.drawable.ic_pause, R.string.playback_notification_pause),
+        REPLAY(R.drawable.ic_play, R.string.playback_replay),
+        RETRY(R.drawable.ic_play, R.string.playback_retry)
+    }
+
+    private fun Player.playbackAction(): PlaybackAction = when {
+        !Util.shouldShowPlayButton(this) -> PlaybackAction.PAUSE
+        playbackState == Player.STATE_ENDED -> PlaybackAction.REPLAY
+        playerError != null -> PlaybackAction.RETRY
+        else -> PlaybackAction.PLAY
+    }
+
+    private fun togglePlayback(showFeedback: Boolean = false) {
         val activePlayer = player ?: return
-        if (activePlayer.isPlaying) {
-            activePlayer.pause()
-            updatePlayPauseIcon(false)
-        } else {
-            activePlayer.play()
-            updatePlayPauseIcon(true)
-        }
-        scheduleOverlayHide()
+        val action = activePlayer.playbackAction()
+        if (!Util.handlePlayPauseButtonAction(activePlayer)) return
+        if (showFeedback) showGestureText(getString(action.label))
+        showOverlay()
     }
 
     private fun playPrevious() {
-        val activePlayer = player ?: return
-        if (playlistEntries.size <= 1) {
-            return
-        }
-        activePlayer.seekToPreviousMediaItem()
-        showOverlay()
+        player?.let { navigateToItem(it, it.previousMediaItemIndex) }
     }
 
     private fun playNext() {
-        val activePlayer = player ?: return
-        if (playlistEntries.size <= 1) {
-            return
-        }
-        activePlayer.seekToNextMediaItem()
-        showOverlay()
+        player?.let { navigateToItem(it, it.nextMediaItemIndex) }
     }
 
-    private fun updatePlayPauseIcon(isPlaying: Boolean) {
-        if (renderedIsPlaying == isPlaying) {
-            return
-        }
-        renderedIsPlaying = isPlaying
-        val icon = if (isPlaying) {
-            R.drawable.ic_pause
-        } else {
-            R.drawable.ic_play
-        }
-        playPauseButton.setImageResource(icon)
+    private fun navigateToItem(activePlayer: ExoPlayer, index: Int) {
+        val entry = playlistEntries.getOrNull(index) ?: return
+        if (index == activePlayer.currentMediaItemIndex) return
+        val startMs = resolveResumePosition(entry.uri)
+        activePlayer.setSeekParameters(SeekParameters.EXACT)
+        activePlayer.seekTo(index, startMs)
+        showOverlay()
     }
 
     private fun updateNavigationButtons() {
@@ -807,6 +908,32 @@ class PlayerActivity : BaseActivity() {
         nextButton.alpha = if (hasNext) 1f else 0.4f
     }
 
+    private fun stopProgressUpdates() {
+        if (!progressPosted) return
+        uiHandler.removeCallbacks(progressUpdater)
+        progressPosted = false
+    }
+
+    private fun syncProgress() {
+        val activePlayer = player ?: return
+        if (isOverlayHiding || overlayContainer.visibility != View.VISIBLE || isInPictureInPictureMode) {
+            stopProgressUpdates()
+            return
+        }
+        val seeking = activePlayer.isScrubbingModeEnabled || seekController.isSeeking()
+        val position = if (seeking) {
+            seekController.interactivePosition(activePlayer.toPlaybackSnapshot())
+        } else {
+            activePlayer.currentPosition
+        }
+        updateProgress(position, activePlayer.duration)
+        if (!activePlayer.isPlaying || seeking) {
+            stopProgressUpdates()
+        } else if (!progressPosted) {
+            progressPosted = uiHandler.postDelayed(progressUpdater, UI_UPDATE_INTERVAL_MS)
+        }
+    }
+
     private fun updateProgress(positionMs: Long, durationMs: Long) {
         val positionSeconds = positionMs.coerceAtLeast(0L) / 1000L
         if (durationMs == C.TIME_UNSET || durationMs <= 0) {
@@ -823,8 +950,9 @@ class PlayerActivity : BaseActivity() {
             }
             return
         }
-        if (!seekBar.isEnabled) {
-            seekBar.isEnabled = true
+        if (player?.isScrubbingModeEnabled != true) {
+            val canSeek = player?.canSeekByTouch() == true
+            if (seekBar.isEnabled != canSeek) seekBar.isEnabled = canSeek
         }
         val safeDuration = durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         if (seekBar.max != safeDuration) {
@@ -852,9 +980,97 @@ class PlayerActivity : BaseActivity() {
             mediaItemIndex = currentMediaItemIndex,
             positionMs = currentPosition.coerceAtLeast(0L),
             durationMs = knownDuration,
-            isReady = playbackState == Player.STATE_READY,
-            isLoading = isLoading
+            isReady = playbackState == Player.STATE_READY
         )
+    }
+
+    private fun Player.canSeekByTouch(): Boolean =
+        isCurrentMediaItemSeekable && isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+
+    private fun startTouchPreview(source: SeekSource, widthPx: Int): Boolean {
+        val activePlayer = player ?: return false
+        if (!activePlayer.canSeekByTouch()) return false
+
+        val snapshot = activePlayer.toPlaybackSnapshot()
+        val duration = snapshot.durationMs
+        val rangeMs = if (source == SeekSource.SWIPE) {
+            minOf(duration ?: SWIPE_SEEK_MAX_RANGE_MS, SWIPE_SEEK_MAX_RANGE_MS)
+        } else {
+            duration ?: return false
+        }
+        cancelPreviewFrame()
+        stopProgressUpdates()
+        uiHandler.removeCallbacks(checkPendingSeek)
+        uiHandler.removeCallbacks(hideOverlayRunnable)
+        updateLoadingSpinner(false)
+        val startMs = seekController.startPreview(source, snapshot)
+        if (source == SeekSource.SWIPE) {
+            swipeSeekStartPositionMs = startMs
+            swipeMsPerPixel = rangeMs.toDouble() / widthPx
+        }
+        // Media3 expresses tolerance as a fraction of the entire video, even for a short swipe.
+        val tolerance = if (duration != null) {
+            (SCRUB_TOLERANCE_DP * resources.displayMetrics.density / widthPx * rangeMs / duration)
+                .coerceAtMost(1.0)
+        } else {
+            0.0
+        }
+        activePlayer.setScrubbingModeParameters(
+            activePlayer.scrubbingModeParameters.buildUpon()
+                .setFractionalSeekTolerance(tolerance, tolerance)
+                .build()
+        )
+        activePlayer.setScrubbingModeEnabled(true)
+        return true
+    }
+
+    private fun updateTouchPreview(activePlayer: ExoPlayer, targetMs: Long): Long? {
+        if (!activePlayer.isScrubbingModeEnabled) return null
+        val snapshot = activePlayer.toPlaybackSnapshot()
+        val previous = seekController.interactivePosition(snapshot)
+        val preview = seekController.updatePreview(targetMs, snapshot)
+        if (!preview.isPreviewing) return null
+        val position = preview.displayedPositionMs
+        if (position != previous) {
+            updateProgress(position, activePlayer.duration)
+            if (!previewFramePosted) {
+                previewFramePosted = true
+                playerView.postOnAnimation(previewFrame)
+            }
+        }
+        return position
+    }
+
+    private fun cancelPreviewFrame() {
+        if (!previewFramePosted) return
+        playerView.removeCallbacks(previewFrame)
+        previewFramePosted = false
+    }
+
+    private fun finishTouchPreview(canceled: Boolean) {
+        cancelPreviewFrame()
+        val activePlayer = player ?: return
+        // Leave scrub mode before issuing either an exact commit or a rollback.
+        activePlayer.setScrubbingModeEnabled(false)
+        val snapshot = activePlayer.toPlaybackSnapshot()
+        val command = seekController.finishPreview(snapshot, canceled)
+        if (command != null) {
+            dispatchSeek(command)
+        } else {
+            updatePlaybackUi()
+        }
+        // A paused drag may finish without another playback event to publish a resolved title.
+        updatePlaybackControls()
+    }
+
+    private fun cancelSeeking() {
+        cancelPreviewFrame()
+        uiHandler.removeCallbacks(checkPendingSeek)
+        val wasDragging = swipeMode != SwipeMode.NONE || player?.isScrubbingModeEnabled == true
+        resetSwipe()
+        seekController.cancel()
+        player?.setScrubbingModeEnabled(false)
+        if (wasDragging && !isInPictureInPictureMode) showOverlay()
     }
 
     private fun requestSeek(targetMs: Long, source: SeekSource) {
@@ -869,7 +1085,6 @@ class PlayerActivity : BaseActivity() {
             SeekAccuracy.CLOSEST_SYNC -> SeekParameters.CLOSEST_SYNC
         }
         activePlayer.setSeekParameters(parameters)
-        updateProgress(command.targetMs, activePlayer.duration)
         updatePlaybackUi()
         activePlayer.seekTo(command.targetMs)
     }
@@ -884,7 +1099,7 @@ class PlayerActivity : BaseActivity() {
             )
         )
         showGestureText(if (deltaMs > 0) "+10s" else "-10s")
-        scheduleOverlayHide()
+        showOverlay()
     }
 
     private fun toggleOverlay() {
@@ -896,6 +1111,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun hideOverlay(animate: Boolean) {
+        stopProgressUpdates()
         uiHandler.removeCallbacks(hideOverlayRunnable)
         overlayContainer.animate().cancel()
         if (animate && overlayContainer.visibility == View.VISIBLE) {
@@ -917,23 +1133,18 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun ensureOverlayVisible() {
+        val wasHidden = isOverlayHiding || overlayContainer.visibility != View.VISIBLE
         overlayContainer.animate().cancel()
         isOverlayHiding = false
         overlayContainer.alpha = 1f
         overlayContainer.visibility = View.VISIBLE
+        if (wasHidden) syncProgress()
     }
 
     private fun showOverlay() {
-        scheduleOverlayHide()
-        player?.let { activePlayer ->
-            val seekUi = seekController.onPlayerProgress(activePlayer.toPlaybackSnapshot())
-            updateProgress(seekUi.displayedPositionMs, activePlayer.duration)
-        }
-    }
-
-    private fun scheduleOverlayHide() {
         ensureOverlayVisible()
         uiHandler.removeCallbacks(hideOverlayRunnable)
+        if (swipeMode != SwipeMode.NONE || player?.isScrubbingModeEnabled == true) return
         uiHandler.postDelayed(hideOverlayRunnable, OVERLAY_AUTO_HIDE_MS)
     }
 
@@ -960,7 +1171,6 @@ class PlayerActivity : BaseActivity() {
             isPointInsideView(event, durationText) ||
             isPointInsideView(event, topBar) ||
             isPointInsideView(event, bottomBar) ||
-            isPointInsideView(event, loadingSpinner) ||
             isPointInsideView(event, errorText)
     }
 
@@ -978,59 +1188,73 @@ class PlayerActivity : BaseActivity() {
             y <= location[1] + view.height
     }
 
-    private fun handleSwipeAdjustments(event: MotionEvent, width: Int, height: Int) {
-        if (width <= 0 || height <= 0) {
-            return
+    private fun resetSwipe() {
+        swipeTarget = null
+        swipePointerId = MotionEvent.INVALID_POINTER_ID
+        swipeMode = SwipeMode.NONE
+    }
+
+    private fun swipePositionMs(dx: Float): Long =
+        swipeSeekStartPositionMs + kotlin.math.round(dx * swipeMsPerPixel).toLong()
+
+    private fun finishSwipe(canceled: Boolean, finalX: Float? = null) {
+        val mode = swipeMode
+        resetSwipe()
+        if (mode == SwipeMode.NONE) return
+        if (canceled) {
+            uiHandler.removeCallbacks(hideGestureTextRunnable)
+            gestureText.visibility = View.GONE
         }
+        if (mode == SwipeMode.HORIZONTAL) {
+            // UP may contain a newer coordinate than the last MOVE. Only send the exact seek.
+            if (!canceled && finalX != null) {
+                player?.let {
+                    seekController.updatePreview(swipePositionMs(finalX - startX), it.toPlaybackSnapshot())
+                }
+            }
+            finishTouchPreview(canceled)
+        }
+        showOverlay()
+    }
+
+    private fun handleSwipeAdjustments(event: MotionEvent, width: Int, height: Int) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                swipePointerId = event.getPointerId(0)
                 startX = event.x
                 startY = event.y
                 adjustLeftSide = startX < width / 2f
-                isAdjusting = false
                 swipeMode = SwipeMode.NONE
                 startBrightness = getCurrentBrightness()
                 startVolume = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
-                swipeSeekStartPositionMs = player?.let {
-                    seekController.interactivePosition(it.toPlaybackSnapshot())
-                } ?: 0L
             }
             MotionEvent.ACTION_MOVE -> {
-                val dy = event.y - startY
-                val dx = event.x - startX
-                    if (!isAdjusting) {
+                val pointerIndex = event.findPointerIndex(swipePointerId)
+                if (pointerIndex < 0) return finishSwipe(canceled = true)
+                if (width <= 0 || height <= 0) return
+                val dy = event.getY(pointerIndex) - startY
+                val dx = event.getX(pointerIndex) - startX
+                if (swipeMode == SwipeMode.NONE) {
                     val absDx = kotlin.math.abs(dx)
                     val absDy = kotlin.math.abs(dy)
                     if (absDx <= swipeThresholdPx && absDy <= swipeThresholdPx) {
                         return
                     }
-                    isAdjusting = true
-                    showOverlay()
                     swipeMode = if (absDx > absDy) {
                         SwipeMode.HORIZONTAL
                     } else {
                         SwipeMode.VERTICAL
                     }
-                    if (swipeMode == SwipeMode.HORIZONTAL) {
-                        player?.let { seekController.startPreview(it.toPlaybackSnapshot()) }
+                    if (swipeMode == SwipeMode.HORIZONTAL && !startTouchPreview(SeekSource.SWIPE, width)) {
+                        resetSwipe()
+                        return
                     }
+                    showOverlay()
                 }
                 if (swipeMode == SwipeMode.HORIZONTAL) {
                     val activePlayer = player ?: return
                     val duration = activePlayer.duration
-                    val seekRange = if (duration == C.TIME_UNSET || duration <= 0L) {
-                        SWIPE_SEEK_MAX_RANGE_MS
-                    } else {
-                        duration.coerceAtMost(SWIPE_SEEK_MAX_RANGE_MS)
-                    }
-                    val seekDelta = (dx / width.toFloat()) * seekRange.toFloat()
-                    val target = if (duration == C.TIME_UNSET || duration <= 0L) {
-                        (swipeSeekStartPositionMs + kotlin.math.round(seekDelta).toLong()).coerceAtLeast(0L)
-                    } else {
-                        (swipeSeekStartPositionMs + kotlin.math.round(seekDelta).toLong()).coerceIn(0L, duration)
-                    }
-                    val seekUi = seekController.updatePreview(target, activePlayer.toPlaybackSnapshot())
-                    updateProgress(seekUi.displayedPositionMs, duration)
+                    val target = updateTouchPreview(activePlayer, swipePositionMs(dx)) ?: return
                     val deltaLabel = formatTime(kotlin.math.abs(target - swipeSeekStartPositionMs))
                     val direction = if (target >= swipeSeekStartPositionMs) "+" else "-"
                     val positionLabel = formatTime(target)
@@ -1058,24 +1282,14 @@ class PlayerActivity : BaseActivity() {
                     }
                 }
             }
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_CANCEL -> {
-                if (swipeMode == SwipeMode.HORIZONTAL) {
-                    val activePlayer = player
-                    if (event.actionMasked == MotionEvent.ACTION_UP && activePlayer != null) {
-                        seekController.commitPreview(SeekSource.SWIPE, activePlayer.toPlaybackSnapshot())
-                            ?.let(::dispatchSeek)
-                    } else if (activePlayer != null) {
-                        seekController.cancel()
-                        updateProgress(activePlayer.currentPosition, activePlayer.duration)
-                    }
-                }
-                if (isAdjusting) {
-                    scheduleOverlayHide()
-                }
-                isAdjusting = false
-                swipeMode = SwipeMode.NONE
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val ownerLifted = event.getPointerId(event.actionIndex) == swipePointerId
+                if (!ownerLifted && event.actionMasked == MotionEvent.ACTION_POINTER_UP) return
+                val rejected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (event.flags and MotionEvent.FLAG_CANCELED) != 0
+                finishSwipe(canceled = !ownerLifted || rejected, finalX = event.getX(event.actionIndex))
             }
+            MotionEvent.ACTION_CANCEL -> finishSwipe(canceled = true)
         }
     }
 
@@ -1213,9 +1427,7 @@ class PlayerActivity : BaseActivity() {
                 persistSubtitleSelection(null)
             }
             applySubtitleEnabled(subtitleEnabled)
-            if (isChecked) {
-                attachResolvedSubtitleToCurrentItem()
-            }
+            if (isChecked) requestSubtitleRefresh()
         }
 
         selectRow.setOnClickListener {
@@ -1368,26 +1580,60 @@ class PlayerActivity : BaseActivity() {
         selectedSubtitle = source
         persistSubtitleSelection(source)
         applySubtitleEnabled(subtitleEnabled)
-        updateSubtitleButtonState()
+        requestSubtitleRefresh()
+    }
+
+    private fun cancelSubtitleRefresh() {
+        subtitleRefreshPending = false
+        subtitleRefreshPosted = false
+        uiHandler.removeCallbacks(refreshSubtitle)
+    }
+
+    private fun requestSubtitleRefresh() {
+        if (!subtitleEnabled || player == null || subtitleRefreshPending) return
+        // Read the latest selection after listener dispatch, never a captured track or position.
+        subtitleRefreshPending = true
+        scheduleSubtitleRefresh()
+    }
+
+    private fun ExoPlayer.canRefreshSubtitle(): Boolean =
+        !isScrubbingModeEnabled && !seekController.isSeeking() && playbackState != Player.STATE_ENDED
+
+    private fun scheduleSubtitleRefresh() {
+        if (!subtitleRefreshPending || subtitleRefreshPosted || player?.canRefreshSubtitle() != true) return
+        subtitleRefreshPosted = uiHandler.post(refreshSubtitle)
+    }
+
+    private fun refreshCurrentSubtitle() {
+        if (!subtitleRefreshPending) return
         val activePlayer = player ?: return
-        if (!subtitleEnabled) {
-            return
+        // A gesture can start between posting this task and running it.
+        if (!activePlayer.canRefreshSubtitle()) return
+        subtitleRefreshPending = false
+        if (!subtitleEnabled) return
+        val index = activePlayer.currentMediaItemIndex
+        val current = activePlayer.currentMediaItem ?: return
+        if (index != playlistIndex || current.localConfiguration?.uri != videoUri ||
+            playlistEntries.getOrNull(index)?.uri != videoUri
+        ) return
+        val desired = selectedSubtitle?.let { buildSubtitleConfiguration(it) ?: return }
+        val replacement = current.subtitleReplacement(desired) ?: return
+
+        // Keep the other entries and their resolved configurations.
+        val items = List(activePlayer.mediaItemCount) { itemIndex ->
+            if (itemIndex == index) replacement else activePlayer.getMediaItemAt(itemIndex)
         }
-        if (source != null && buildSubtitleConfiguration(source) == null) return
         val position = activePlayer.currentPosition.coerceAtLeast(0L)
         val playWhenReady = activePlayer.playWhenReady
-        val index = activePlayer.currentMediaItemIndex
         val previousSeekParameters = activePlayer.seekParameters
-        if (index < 0 || index >= playlistEntries.size) return
         // Media3 can treat an item with the same video URI as update-compatible and keep its
         // existing media source. Recreate the sources so a newly added external subtitle becomes
         // an actual text track rather than only updated MediaItem metadata.
         replacingSubtitleItem = true
         try {
             activePlayer.setSeekParameters(SeekParameters.EXACT)
-            activePlayer.setMediaItems(buildMediaItems(), index, position)
-            activePlayer.prepare()
-            applySubtitleEnabled(subtitleEnabled)
+            activePlayer.setMediaItems(items, index, position)
+            if (activePlayer.playbackState == Player.STATE_IDLE) activePlayer.prepare()
             activePlayer.playWhenReady = playWhenReady
         } finally {
             activePlayer.setSeekParameters(previousSeekParameters)
@@ -1442,79 +1688,81 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun applySubtitleEnabled(enabled: Boolean) {
+        if (!enabled) cancelSubtitleRefresh()
+        updateSubtitleButtonState()
         val activePlayer = player ?: return
-        val updated = activePlayer.trackSelectionParameters
+        val parameters = activePlayer.trackSelectionParameters
+        val textEnabled = C.TRACK_TYPE_TEXT !in parameters.disabledTrackTypes
+        if (textEnabled == enabled) return
+        activePlayer.trackSelectionParameters = parameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
             .build()
-        activePlayer.trackSelectionParameters = updated
-        updateSubtitleButtonState()
     }
 
-    private fun resolveResumePosition(): Long {
-        val info = loadResumeInfo() ?: return 0L
-        if (info.positionMs < RESUME_MIN_SAVE_MS) {
-            clearResumePosition()
+    private fun resolveResumePosition(uri: Uri): Long {
+        dismissResumePrompt()
+        val position = subtitlePreferences.getLong(resumePositionKey(uri), -1L)
+        if (position < 0L) return 0L
+        val duration = subtitlePreferences.getLong(resumeDurationKey(uri), 0L)
+        val startMs = resumeStartMs(position, duration)
+        if (startMs > 0L) pendingResumePrompt = uri else clearResumePosition(uri)
+        return startMs
+    }
+
+    private fun saveDepartingItem(old: Player.PositionInfo) {
+        val entry = playlistEntries.getOrNull(old.mediaItemIndex) ?: return
+        if (old.contentPositionMs < 0L || old.mediaItemIndex != playlistIndex || entry.uri != videoUri ||
+            old.mediaItem?.localConfiguration?.uri != entry.uri
+        ) return
+        val position = seekController.positionForSave(
+            playbackSessionId, old.mediaItemIndex, old.contentPositionMs
+        )
+        savePlayback(entry.uri, entry.title, position, currentDurationMs)
+    }
+
+    private fun saveCurrentPlayback(activePlayer: ExoPlayer): Long {
+        if (activePlayer.playbackState == Player.STATE_ENDED && !activePlayer.isScrubbingModeEnabled) {
             return 0L
         }
-        if (info.durationMs > 0L && info.positionMs >= info.durationMs - RESUME_END_THRESHOLD_MS) {
-            clearResumePosition()
-            return 0L
-        }
-        pendingResumePrompt = true
-        return (info.positionMs - RESUME_BACK_MS).coerceAtLeast(0L)
+        val snapshot = activePlayer.toPlaybackSnapshot()
+        val position = seekController.positionForSave(snapshot)
+        savePlayback(videoUri, titleText.text.toString(), position, snapshot.durationMs ?: currentDurationMs)
+        return position
     }
 
-    private fun loadResumeInfo(): ResumeInfo? {
-        val key = resumePositionKey(videoUri)
-        val position = subtitlePreferences.getLong(key, -1L)
-        if (position <= 0L) {
-            return null
-        }
-        val duration = subtitlePreferences.getLong(resumeDurationKey(videoUri), -1L)
-        return ResumeInfo(position, duration)
-    }
-
-    private fun saveResumePosition() {
-        val activePlayer = player ?: return
-        val position = activePlayer.currentPosition
-        if (position < RESUME_MIN_SAVE_MS) {
-            clearResumePosition()
-            return
-        }
-        val duration = activePlayer.duration
-        if (duration != C.TIME_UNSET && duration > 0L &&
-            position >= duration - RESUME_END_THRESHOLD_MS
-        ) {
-            clearResumePosition()
+    private fun savePlayback(uri: Uri, title: String, actualPositionMs: Long, durationMs: Long) {
+        // Skipping an item before it was ready must not erase its existing resume point.
+        if (recordStartWhenReady) return
+        val positionMs = positionAfterResume(actualPositionMs, resumeAnchorMs)
+        if (resumeStartMs(positionMs, durationMs) == 0L) {
+            clearResumePosition(uri)
+            recordRecentPlayback(uri, title, 0L, 0L)
             return
         }
         subtitlePreferences.edit()
-            .putLong(resumePositionKey(videoUri), position)
-            .putLong(resumeDurationKey(videoUri), if (duration == C.TIME_UNSET) 0L else duration)
+            .putLong(resumePositionKey(uri), positionMs)
+            .putLong(resumeDurationKey(uri), durationMs)
             .apply()
+        recordRecentPlayback(uri, title, positionMs, durationMs)
     }
 
-    private fun saveRecentPlaybackSnapshot() {
-        val activePlayer = player ?: return
-        if (!::videoUri.isInitialized) {
-            return
-        }
-        val duration = activePlayer.duration
-        val safeDuration = if (duration == C.TIME_UNSET || duration < 0L) 0L else duration
-        val title = titleText.text?.toString()?.takeIf { it.isNotBlank() }
-            ?: playlistEntries.getOrNull(playlistIndex)?.title.orEmpty()
-        recordRecentPlayback(videoUri, title, activePlayer.currentPosition, safeDuration)
+    private fun markCompleted() {
+        dismissResumePrompt()
+        resumeAnchorMs = 0L
+        recordStartWhenReady = false
+        clearResumePosition(videoUri)
+        recordRecentPlayback(videoUri, titleText.text.toString(), 0L, 0L)
     }
 
     private fun recordRecentPlayback(uri: Uri, title: String, positionMs: Long, durationMs: Long) {
         recentPlaybackStore.recordPlayback(uri, title, positionMs, durationMs)
     }
 
-    private fun clearResumePosition() {
+    private fun clearResumePosition(uri: Uri) {
         subtitlePreferences.edit()
-            .remove(resumePositionKey(videoUri))
-            .remove(resumeDurationKey(videoUri))
+            .remove(resumePositionKey(uri))
+            .remove(resumeDurationKey(uri))
             .apply()
     }
 
@@ -1523,11 +1771,15 @@ class PlayerActivity : BaseActivity() {
     private fun resumeDurationKey(uri: Uri): String = KEY_RESUME_DURATION_PREFIX + uri.toString()
 
     private fun maybeShowResumePrompt() {
-        if (!pendingResumePrompt) {
-            return
-        }
-        pendingResumePrompt = false
+        if (pendingResumePrompt != videoUri) return
+        pendingResumePrompt = null
         showResumeButton()
+    }
+
+    private fun dismissResumePrompt() {
+        pendingResumePrompt = null
+        uiHandler.removeCallbacks(hideResumeButtonRunnable)
+        resumeButton.visibility = View.GONE
     }
 
     private fun showResumeButton() {
@@ -1537,9 +1789,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun restartFromBeginning() {
-        uiHandler.removeCallbacks(hideResumeButtonRunnable)
-        resumeButton.visibility = View.GONE
-        clearResumePosition()
+        dismissResumePrompt()
+        resumeAnchorMs = 0L
+        clearResumePosition(videoUri)
         requestSeek(0L, SeekSource.RESTART)
         showOverlay()
     }
@@ -1558,11 +1810,12 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun clearPlaybackError() {
-        errorText.visibility = View.GONE
+        if (errorText.visibility != View.GONE) errorText.visibility = View.GONE
     }
 
     private fun updateLoadingSpinner(visible: Boolean) {
         if (!visible) {
+            if (!pendingLoadingSpinner && loadingSpinner.visibility != View.VISIBLE) return
             pendingLoadingSpinner = false
             uiHandler.removeCallbacks(showLoadingSpinnerRunnable)
             loadingSpinner.visibility = View.GONE
@@ -1575,19 +1828,24 @@ class PlayerActivity : BaseActivity() {
         uiHandler.postDelayed(showLoadingSpinnerRunnable, LOADING_SPINNER_DELAY_MS)
     }
 
-    private fun updatePlaybackUi(explicitError: PlaybackException? = null) {
+    private fun updatePlaybackUi() {
         val activePlayer = player ?: return
-        val error = explicitError ?: activePlayer.playerError
+        // Scrub seeks generate frequent callbacks without changing playback intent.
+        if (activePlayer.isScrubbingModeEnabled) return
+        syncProgress()
+        // Seek deadlines and deferred subtitles must work even with no visible progress bar.
+        uiHandler.removeCallbacks(checkPendingSeek)
+        seekController.nextCheckDelayMs()?.let { uiHandler.postDelayed(checkPendingSeek, it) }
+        scheduleSubtitleRefresh()
+        val error = activePlayer.playerError
         if (error != null) {
             showPlaybackError(error)
         } else {
             clearPlaybackError()
         }
-        val buffering = activePlayer.playbackState == Player.STATE_BUFFERING || activePlayer.isLoading
+        val buffering = activePlayer.playWhenReady && activePlayer.playbackState == Player.STATE_BUFFERING
         val seeking = seekController.isSeeking()
         updateLoadingSpinner((buffering || seeking) && error == null)
-        updatePlayPauseIcon(activePlayer.isPlaying)
-        updatePlaybackNotification()
     }
 
     private fun loadPlaybackSpeed() {
@@ -1774,7 +2032,7 @@ class PlayerActivity : BaseActivity() {
                 if (entry.uri == uri) entry.copy(title = title) else entry
             }
             titleText.text = title
-            updatePlaybackNotification()
+            updatePlaybackControls()
         }
     }
 
@@ -1783,9 +2041,10 @@ class PlayerActivity : BaseActivity() {
         val title: String
     )
 
-    private data class ResumeInfo(
+    private data class StoppedPlayback(
         val positionMs: Long,
-        val durationMs: Long
+        val playWhenReady: Boolean,
+        val resumeAnchorMs: Long
     )
 
     private fun updateSubtitleButtonState() {
@@ -1950,8 +2209,8 @@ class PlayerActivity : BaseActivity() {
                 subtitleDialogSelectValue?.text =
                     selectedSubtitle?.label ?: getString(R.string.subtitle_none)
                 updateSubtitleDialogEnabled(subtitleEnabled)
-                updateSubtitleButtonState()
-                attachResolvedSubtitleToCurrentItem()
+                applySubtitleEnabled(subtitleEnabled)
+                requestSubtitleRefresh()
                 if (result != null) requestNearbySubtitleCandidates()
             } else {
                 attachResolvedSubtitleToQueuedItem(
@@ -1961,11 +2220,6 @@ class PlayerActivity : BaseActivity() {
                 )
             }
         }
-    }
-
-    private fun attachResolvedSubtitleToCurrentItem() {
-        val source = selectedSubtitle ?: return
-        applySubtitleSelection(source)
     }
 
     private fun attachResolvedSubtitleToQueuedItem(
@@ -1979,10 +2233,20 @@ class PlayerActivity : BaseActivity() {
             return
         }
         val activePlayer = player ?: return
-        if (index == activePlayer.currentMediaItemIndex || index >= activePlayer.mediaItemCount) {
-            return
-        }
-        activePlayer.replaceMediaItem(index, buildMediaItem(entry, source))
+        // Avoid editing the shuffle order or the timeline during a seek. Cached candidates
+        // are checked again when the item becomes current.
+        if (index == activePlayer.currentMediaItemIndex || index >= activePlayer.mediaItemCount ||
+            activePlayer.shuffleModeEnabled || activePlayer.isScrubbingModeEnabled || seekController.isSeeking()
+        ) return
+        val queued = activePlayer.getMediaItemAt(index)
+        if (queued.localConfiguration?.uri != entry.uri) return
+        val desired = buildSubtitleConfiguration(source) ?: return
+        val replacement = queued.subtitleReplacement(desired) ?: return
+
+        // replaceMediaItem can update only the metadata for the same video URI. Insert
+        // a fresh source before removing the old one so its external text track exists.
+        activePlayer.addMediaItem(index + 1, replacement)
+        activePlayer.removeMediaItem(index)
     }
 
     private fun persistSubtitleEnabled() {
@@ -2036,18 +2300,17 @@ class PlayerActivity : BaseActivity() {
 
     private fun prepareSubtitleUri(source: SubtitleSource): Uri? {
         val encoding = preferredSubtitleEncoding
+        val revision = subtitleSelectionRevision
+        val session = playbackSessionId
+        val index = playlistIndex
+        val video = videoUri
         return subtitleCoordinator.prepare(source, encoding) { preparedUri ->
-            if (preparedUri == null) {
-                if (subtitleEnabled && selectedSubtitle?.uri == source.uri &&
-                    preferredSubtitleEncoding == encoding
-                ) {
-                    Toast.makeText(this, R.string.subtitle_load_failed, Toast.LENGTH_SHORT).show()
-                }
-                return@prepare
-            }
-            if (selectedSubtitle?.uri == source.uri && preferredSubtitleEncoding == encoding) {
-                attachResolvedSubtitleToCurrentItem()
-            }
+            if (session != playbackSessionId || index != playlistIndex || video != videoUri ||
+                revision != subtitleSelectionRevision || !subtitleEnabled ||
+                selectedSubtitle?.uri != source.uri || preferredSubtitleEncoding != encoding
+            ) return@prepare
+            if (preparedUri != null) requestSubtitleRefresh()
+            else Toast.makeText(this, R.string.subtitle_load_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2099,7 +2362,7 @@ class PlayerActivity : BaseActivity() {
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            val activePlayer = player ?: return false
+            if (player == null) return false
             val x = e.x
             val width = playerView.width
             if (width <= 0) {
@@ -2109,8 +2372,7 @@ class PlayerActivity : BaseActivity() {
             if (x < third) {
                 seekBy(-SEEK_JUMP_MS)
             } else if (x < third * 2f) {
-                togglePlayback()
-                showGestureText(if (activePlayer.isPlaying) "Play" else "Pause")
+                togglePlayback(showFeedback = true)
             } else {
                 seekBy(SEEK_JUMP_MS)
             }
@@ -2134,8 +2396,7 @@ class PlayerActivity : BaseActivity() {
 
         private const val STATE_USER_ORIENTATION = "state_user_orientation"
         private const val SEEK_JUMP_MS = 10_000L
-        private const val SEEK_BACK_BUFFER_MS = 15_000
-        private const val BUFFER_FOR_PLAYBACK_AFTER_SEEK_MS = 350
+        private const val SCRUB_TOLERANCE_DP = 2.0
         private const val UI_UPDATE_INTERVAL_MS = 250L
         private const val OVERLAY_AUTO_HIDE_MS = 2500L
         private const val OVERLAY_FADE_OUT_MS = 300L
@@ -2160,9 +2421,6 @@ class PlayerActivity : BaseActivity() {
         private const val ENCODING_UTF8 = "UTF-8"
         private const val ENCODING_EUC_KR = "EUC-KR"
         private const val ENCODING_CP949 = "CP949"
-        private const val RESUME_MIN_SAVE_MS = 2_000L
-        private const val RESUME_END_THRESHOLD_MS = 2_000L
-        private const val RESUME_BACK_MS = 1_500L
         private const val RESUME_PROMPT_MS = 2_500L
         private const val PLAYBACK_NOTIFICATION_CHANNEL_ID = "playback"
         private const val PLAYBACK_NOTIFICATION_ID = 1001

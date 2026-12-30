@@ -95,7 +95,8 @@ internal class SubtitleCoordinator(context: Context) {
         }
         val key = PreparationKey(source.uri, encoding)
         preparedUris[key]?.let { return it }
-        if (preparationCallbacks.putIfAbsent(key, onComplete) != null) return null
+        // Reuse an in-flight conversion, but notify the latest selection if it was re-enabled.
+        if (preparationCallbacks.put(key, onComplete) != null) return null
 
         val generation = preparationGeneration.get()
         conversionResolver.execute {
