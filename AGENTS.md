@@ -3,6 +3,12 @@
 - 사용자가 명시적으로 요청하기 전까지 빌드 및 빌드 테스트를 실행하지 않는다.
 - 커밋 후 원격 저장소에 push할 때 커밋 메시지는 한국어로 작성한다.
 
+## 광고 및 무광고 빌드
+
+- 공통 기능과 리소스는 `app/src/main`에서 관리한다. 광고 SDK, 개인정보 동의 및 광고 전용 리소스는 `app/src/ads`에 두고, 무광고용 구현은 `app/src/noAds`에 둔다. 광고 라이브러리는 `adsImplementation`으로 추가한다.
+- Android Studio의 Build Variants에서 `noAdsDebug`, `noAdsRelease`, `adsDebug`, `adsRelease`를 선택한다. 두 Flavor는 기본 앱 버전 설정을 공유한다.
+- 배포용 AAB는 선택한 Flavor에 맞춰 생성하며 Git으로 관리하지 않는다.
+
 ## 출시 노트 관리
 
 - `app/build.gradle.kts`의 `versionName` 또는 `versionCode`를 올릴 때마다 같은 작업에서 `RELEASE_NOTES.md`를 자동으로 갱신한다.

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="advanced_settings_privacy_options">개인정보 보호 선택사항</string>
+    <string name="privacy_options_open_failed">개인정보 보호 선택사항을 열 수 없습니다.</string>
+    <string name="admob_app_id" translatable="false">ca-app-pub-3776536112737224~3409315519</string>
+    <string name="admob_banner_main_bottom" translatable="false">ca-app-pub-3776536112737224/9901106639</string>
+</resources>

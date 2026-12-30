@@ -22,6 +22,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.nshell.nsplayer.R
+import com.nshell.nsplayer.ads.configureBannerAds
 import com.nshell.nsplayer.data.repository.MediaStoreVideoRepository
 import com.nshell.nsplayer.data.repository.VideoQuery
 import com.nshell.nsplayer.data.repository.VideoQuerySource
@@ -257,6 +258,7 @@ class MainActivity : BaseActivity() {
         }
 
         updateHeaderState()
+        configureBannerAds()
     }
 
     override fun onResume() {

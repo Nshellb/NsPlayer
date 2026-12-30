@@ -25,6 +25,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
 import com.nshell.nsplayer.R
 import com.nshell.nsplayer.NsPlayerApp
+import com.nshell.nsplayer.ads.configurePrivacyOptions
 import com.nshell.nsplayer.data.settings.ThemeMode
 import com.nshell.nsplayer.data.settings.SettingsState
 import com.nshell.nsplayer.data.settings.TranslationEngine
@@ -220,6 +221,8 @@ class AdvancedSettingsActivity : BaseActivity() {
         val privacyPolicyTitle = privacyPolicyRow.findViewById<TextView>(R.id.settingsRowTitle)
         privacyPolicyTitle.text = getString(R.string.advanced_settings_privacy_policy)
         privacyPolicyRow.setOnClickListener { openPrivacyPolicy() }
+
+        configurePrivacyOptions()
 
         val visibleItemIds = listOf(
             R.id.visibleItemThumbnail,
