@@ -19,3 +19,15 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Room 2.2.5 derives the generated database class name from the database class
+# and instantiates it via Class.newInstance(). Its consumer rules keep the
+# classes but do not explicitly keep their no-argument constructors in R8 full mode.
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
+
+# WorkManager 2.7.0 also instantiates input mergers by class name.
+-keep class * extends androidx.work.InputMerger {
+    public <init>();
+}
