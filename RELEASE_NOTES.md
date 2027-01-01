@@ -2,6 +2,20 @@
 
 배포일은 버전 업데이트 작업일을 기준으로 관리한다.
 
+## 1.0.3(4)
+
+- 배포일 — 2027-01-01
+- 배포 기준 커밋 — `커밋 예정`
+
+```text
+<ko-KR>
+- 시작 시 크래시 수정 사항을 포함한 배포 빌드 업데이트
+</ko-KR>
+<en-US>
+- Updated the release build to include the startup crash fix
+</en-US>
+```
+
 ## 1.0.2(3)
 
 - 배포일 — 2026-12-31
