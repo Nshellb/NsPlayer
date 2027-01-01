@@ -1,8 +1,10 @@
 package com.nshell.nsplayer.ui.settings.searchfolders
 
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
@@ -103,8 +105,20 @@ class SearchFoldersActivity : BaseActivity() {
     private fun loadFolders() {
         val nomediaEnabled = currentSettings.nomediaEnabled
         executor.execute {
-            val result = repository.load(contentResolver, nomediaEnabled)
-            runOnUiThread { applyEntries(result) }
+            val result = try {
+                repository.load(contentResolver, nomediaEnabled)
+            } catch (error: RuntimeException) {
+                Log.w("SearchFoldersActivity", "Failed to load search folders", error)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, R.string.search_folders_load_failed, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return@execute
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) applyEntries(result)
+            }
         }
     }
 

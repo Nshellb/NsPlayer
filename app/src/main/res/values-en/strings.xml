@@ -134,6 +134,7 @@
     <string name="search_folders_clear">Clear</string>
     <string name="search_folders_selected_count">Selected %1$d/%2$d</string>
     <string name="search_folders_empty">No video folders found.</string>
+    <string name="search_folders_load_failed">Could not load search folders.</string>
     <string name="search_folders_item_subtitle">%1$s · %2$d videos</string>
     <string name="search_folders_item_count_only">%1$d videos</string>
     <string name="action_not_ready_long">Coming soon.</string>
@@ -148,6 +149,7 @@
     <string name="playback_shuffle_on">Shuffle on</string>
     <string name="playlist_empty">No items to play.</string>
     <string name="playlist_loading">Preparing playlist...</string>
+    <string name="playlist_load_failed">Could not load playlist.</string>
     <string name="select_all">Select all</string>
     <string name="move">Move</string>
     <string name="copy">Copy</string>

@@ -9,7 +9,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
 import com.nshell.nsplayer.R
+import com.nshell.nsplayer.data.recent.RecentPlaybackStore
 import com.nshell.nsplayer.ui.player.PlayerActivity
 
 class RecentPlaybackWidgetProvider : AppWidgetProvider() {
@@ -34,6 +36,8 @@ class RecentPlaybackWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        // Serialize resize/initial updates with background playback refreshes.
+        @Synchronized
         fun refreshAll(context: Context) {
             val appContext = context.applicationContext
             val appWidgetManager = AppWidgetManager.getInstance(appContext)
@@ -42,19 +46,18 @@ class RecentPlaybackWidgetProvider : AppWidgetProvider() {
             if (appWidgetIds.isEmpty()) {
                 return
             }
-            // Refresh localized labels without rebuilding each widget's adapter
-            // and PendingIntent whenever a playback snapshot changes.
-            val labels = RemoteViews(appContext.packageName, R.layout.widget_recent_playback)
-            labels.setTextViewText(
-                R.id.widgetRecentHeader,
-                appContext.getString(R.string.widget_recent_playback_title)
-            )
-            labels.setTextViewText(
-                R.id.widgetRecentEmpty,
-                appContext.getString(R.string.widget_recent_empty)
-            )
-            appWidgetManager.partiallyUpdateAppWidget(appWidgetIds, labels)
-            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widgetRecentList)
+            // Update the existing widget's labels and data without rebuilding its click template.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val items = RecentPlaybackStore(appContext).loadRecent(MAX_ROWS)
+                appWidgetIds.forEach { appWidgetId ->
+                    val views = createLabelViews(appContext)
+                    setCollectionItems(views, appContext, appWidgetId, items)
+                    appWidgetManager.partiallyUpdateAppWidget(appWidgetId, views)
+                }
+            } else {
+                appWidgetManager.partiallyUpdateAppWidget(appWidgetIds, createLabelViews(appContext))
+                notifyLegacyDataChanged(appWidgetManager, appWidgetIds)
+            }
         }
 
         internal fun resolveMaxRows(context: Context, appWidgetId: Int): Int {
@@ -74,19 +77,19 @@ class RecentPlaybackWidgetProvider : AppWidgetProvider() {
             return rows.coerceIn(1, MAX_ROWS)
         }
 
+        @Synchronized
         private fun updateWidget(
             context: Context,
             appWidgetManager: AppWidgetManager,
             appWidgetId: Int
         ) {
-            val views = RemoteViews(context.packageName, R.layout.widget_recent_playback)
-            views.setTextViewText(R.id.widgetRecentHeader, context.getString(R.string.widget_recent_playback_title))
-
-            val serviceIntent = Intent(context, RecentPlaybackWidgetService::class.java).apply {
-                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
-                data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+            val views = createLabelViews(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val items = RecentPlaybackStore(context).loadRecent(MAX_ROWS)
+                setCollectionItems(views, context, appWidgetId, items)
+            } else {
+                setLegacyAdapter(views, context, appWidgetId)
             }
-            views.setRemoteAdapter(R.id.widgetRecentList, serviceIntent)
             views.setEmptyView(R.id.widgetRecentList, R.id.widgetRecentEmpty)
 
             val templateIntent = PlayerActivity.createLaunchIntent(context)
@@ -99,9 +102,63 @@ class RecentPlaybackWidgetProvider : AppWidgetProvider() {
             views.setPendingIntentTemplate(R.id.widgetRecentList, clickTemplate)
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                notifyLegacyDataChanged(appWidgetManager, intArrayOf(appWidgetId))
+            }
+        }
+
+        private fun createLabelViews(context: Context): RemoteViews =
+            RemoteViews(context.packageName, R.layout.widget_recent_playback).apply {
+                setTextViewText(
+                    R.id.widgetRecentHeader,
+                    context.getString(R.string.widget_recent_playback_title)
+                )
+                setTextViewText(
+                    R.id.widgetRecentEmpty,
+                    context.getString(R.string.widget_recent_empty)
+                )
+            }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun setCollectionItems(
+            views: RemoteViews,
+            context: Context,
+            appWidgetId: Int,
+            items: List<RecentPlaybackStore.Item>
+        ) {
+            val collection = RemoteViews.RemoteCollectionItems.Builder()
+                .setHasStableIds(true)
+                .setViewTypeCount(1)
+            items.take(resolveMaxRows(context, appWidgetId)).forEach { item ->
+                collection.addItem(
+                    item.uri.hashCode().toLong(),
+                    createRecentPlaybackRow(context, item)
+                )
+            }
+            views.setRemoteAdapter(R.id.widgetRecentList, collection.build())
+        }
+
+        // Android 10 and 11 require the service-backed adapter.
+        @Suppress("DEPRECATION")
+        private fun setLegacyAdapter(
+            views: RemoteViews,
+            context: Context,
+            appWidgetId: Int
+        ) {
+            val serviceIntent = Intent(context, RecentPlaybackWidgetService::class.java).apply {
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+            }
+            views.setRemoteAdapter(R.id.widgetRecentList, serviceIntent)
+        }
+
+        @Suppress("DEPRECATION")
+        private fun notifyLegacyDataChanged(
+            appWidgetManager: AppWidgetManager,
+            appWidgetIds: IntArray
+        ) {
             appWidgetManager.notifyAppWidgetViewDataChanged(
-                intArrayOf(appWidgetId),
-                R.id.widgetRecentList
+                appWidgetIds, R.id.widgetRecentList
             )
         }
 

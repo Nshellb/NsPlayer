@@ -2,6 +2,30 @@
 
 배포일은 버전 업데이트 작업일을 기준으로 관리한다.
 
+## 1.0.2(3)
+
+- 배포일 — 2026-12-31
+- 배포 기준 커밋 — `커밋 예정`
+
+```text
+<ko-KR>
+- 출시용 앱 실행 시 발생하던 크래시 수정
+- 대량 재생목록 및 선택 상태 저장·복원 안정성 개선
+- 재생 화면 자동 회전 및 화면 속 화면(PiP) 안정성 개선
+- 최근 재생 위젯 갱신 및 Android 버전별 호환성 개선
+- 동영상 및 검색할 폴더 조회 오류 처리 개선
+- 배너 광고 및 개인정보 동의 화면 안정성 개선
+</ko-KR>
+<en-US>
+- Fixed a crash on startup in the release build
+- Improved saving and restoring large playlists and selections
+- Improved auto-rotation and Picture-in-Picture (PiP) stability
+- Improved recent playback widget updates and Android compatibility
+- Improved error handling when loading videos and search folders
+- Improved banner ads and privacy consent screen stability
+</en-US>
+```
+
 ## 1.0.1(2)
 
 - 배포일 — 2026-12-30

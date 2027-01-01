@@ -3,6 +3,7 @@ package com.nshell.nsplayer.data.recent
 import android.content.Context
 import android.net.Uri
 import android.os.Process
+import android.util.Log
 import com.nshell.nsplayer.ui.widget.recent.RecentPlaybackWidgetProvider
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,7 +49,11 @@ class RecentPlaybackStore(context: Context) {
             updated.subList(MAX_ITEMS, updated.size).clear()
         }
         saveRecentInternal(updated)
-        RecentPlaybackWidgetProvider.refreshAll(appContext)
+        try {
+            RecentPlaybackWidgetProvider.refreshAll(appContext)
+        } catch (error: RuntimeException) {
+            Log.w("RecentPlaybackStore", "Failed to refresh playback widgets", error)
+        }
     }
 
     fun loadRecent(maxItems: Int = MAX_ITEMS): List<Item> {

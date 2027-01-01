@@ -1,5 +1,7 @@
 # Custom Video Player Design (NsPlayer)
 
+프로젝트의 공통 소스 관리, 광고·무광고 빌드 구조와 배포 작업 흐름은 [개발 가이드](DEVELOPMENT.md)를 참고한다. 재생바와 플레이어의 최근 개선 설계는 [재생 개선 설계](PLAYBACK_DESIGN.md)에 정리했다.
+
 Goal: implement a custom local-video player with:
 - Play/Pause
 - Double-tap left = -10s, right = +10s

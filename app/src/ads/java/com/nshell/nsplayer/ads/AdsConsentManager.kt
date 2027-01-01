@@ -21,8 +21,10 @@ internal class AdsConsentManager(context: Context) {
             activity,
             parameters,
             {
-                UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) {
-                    onAdsAvailabilityChanged(consentInformation.canRequestAds())
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) {
+                        onAdsAvailabilityChanged(consentInformation.canRequestAds())
+                    }
                 }
             },
             {

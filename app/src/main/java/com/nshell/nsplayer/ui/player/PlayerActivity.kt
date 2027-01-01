@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -26,6 +27,7 @@ import android.widget.ImageButton
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import com.nshell.nsplayer.data.cache.ActivityListStore
 import com.nshell.nsplayer.data.recent.RecentPlaybackStore
 import com.nshell.nsplayer.data.settings.SettingsRepository
 import com.nshell.nsplayer.ui.base.BaseActivity
@@ -354,9 +356,14 @@ class PlayerActivity : BaseActivity() {
             )
         }
 
-        if (!loadPlaylistFromIntent()) {
+        if (!loadPlaylistFromIntent(intent)) {
             finish()
             return
+        }
+        if (savedInstanceState != null) {
+            playlistIndex = savedInstanceState.getInt(STATE_PLAYLIST_INDEX, playlistIndex)
+                .coerceIn(0, playlistEntries.lastIndex)
+            videoUri = playlistEntries[playlistIndex].uri
         }
         titleText.text = playlistEntries.getOrNull(playlistIndex)?.title ?: titleText.text
         requestExternalVideoTitle()
@@ -425,6 +432,7 @@ class PlayerActivity : BaseActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_USER_ORIENTATION, userOrientation)
+        outState.putInt(STATE_PLAYLIST_INDEX, playlistIndex)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -454,8 +462,18 @@ class PlayerActivity : BaseActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_OPENED_FROM_NOTIFICATION, false)) {
-            when (intent.getStringExtra(EXTRA_MEDIA_CONTROL)) {
+        val notificationControl = try {
+            if (intent.getBooleanExtra(EXTRA_OPENED_FROM_NOTIFICATION, false)) {
+                intent.getStringExtra(EXTRA_MEDIA_CONTROL).orEmpty()
+            } else {
+                null
+            }
+        } catch (error: RuntimeException) {
+            Log.w("PlayerActivity", "Failed to read playback intent", error)
+            return
+        }
+        if (notificationControl != null) {
+            when (notificationControl) {
                 MEDIA_CONTROL_PLAY_PAUSE -> togglePlayback()
                 MEDIA_CONTROL_PREVIOUS -> playPrevious()
                 MEDIA_CONTROL_NEXT -> playNext()
@@ -628,10 +646,10 @@ class PlayerActivity : BaseActivity() {
         if (::videoUri.isInitialized) {
             player?.let { saveCurrentPlayback(it) }
         }
-        setIntent(newIntent)
-        if (!loadPlaylistFromIntent()) {
+        if (!loadPlaylistFromIntent(newIntent)) {
             return
         }
+        setIntent(newIntent)
         cancelSubtitleRefresh()
         subtitleSelectionRevision++
         titleText.text = playlistEntries.getOrNull(playlistIndex)?.title ?: titleText.text
@@ -681,16 +699,22 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun updatePictureInPictureParams() {
-        if (!supportsPictureInPicture) {
+        if (!supportsPictureInPicture || isFinishing || isDestroyed) {
             return
         }
-        setPictureInPictureParams(createPictureInPictureParams())
+        try {
+            setPictureInPictureParams(createPictureInPictureParams())
+        } catch (error: RuntimeException) {
+            Log.w("PlayerActivity", "Could not update picture-in-picture parameters", error)
+        }
     }
 
     private fun createPictureInPictureParams(): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
         if (playerView.width > 0 && playerView.height > 0) {
-            builder.setAspectRatio(Rational(playerView.width, playerView.height))
+            val aspectRatio = Rational(playerView.width, playerView.height)
+            // Android only accepts PiP aspect ratios between 1:2.39 and 2.39:1.
+            builder.setAspectRatio(aspectRatio.coerceIn(Rational(100, 239), Rational(239, 100)))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoPipEnabled)
@@ -811,7 +835,7 @@ class PlayerActivity : BaseActivity() {
         val next: PendingIntent
     )
 
-    // The launch intent can include the entire playlist. Refresh it only when its owner changes.
+    // The launch intent references the playlist snapshot. Refresh it only when its owner changes.
     private fun createPlaybackIntents(): PlaybackIntents {
         postedNotification = null
         return PlaybackIntents(
@@ -828,10 +852,20 @@ class PlayerActivity : BaseActivity() {
     ): PendingIntent {
         val openPlayerIntent = Intent(intent).apply {
             setClass(this@PlayerActivity, PlayerActivity::class.java)
-            putExtra(EXTRA_OPENED_FROM_NOTIFICATION, true)
-            if (mediaControl == null) {
-                removeExtra(EXTRA_MEDIA_CONTROL)
+            // Keep only the data needed to restore playback in the notification.
+            replaceExtras(Bundle())
+            val playlistId = this@PlayerActivity.intent.getStringExtra(EXTRA_PLAYLIST_ID)
+            if (playlistId != null) {
+                putExtra(EXTRA_PLAYLIST_ID, playlistId)
+                putExtra(EXTRA_PLAYLIST_INDEX, playlistIndex)
             } else {
+                playlistEntries.getOrNull(playlistIndex)?.let { entry ->
+                    putExtra(EXTRA_URI, entry.uri.toString())
+                    putExtra(EXTRA_TITLE, entry.title)
+                }
+            }
+            putExtra(EXTRA_OPENED_FROM_NOTIFICATION, true)
+            if (mediaControl != null) {
                 putExtra(EXTRA_MEDIA_CONTROL, mediaControl)
             }
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1349,12 +1383,9 @@ class PlayerActivity : BaseActivity() {
         ) {
             return
         }
+        // Media3 already applies display rotation to the reported video size.
         val displayWidth = videoSize.width * videoSize.pixelWidthHeightRatio
-        val landscape = if (videoSize.unappliedRotationDegrees % 180 == 0) {
-            displayWidth > videoSize.height
-        } else {
-            videoSize.height > displayWidth
-        }
+        val landscape = displayWidth > videoSize.height
         val orientation = if (landscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
@@ -1983,27 +2014,50 @@ class PlayerActivity : BaseActivity() {
         return "${label}x"
     }
 
-    private fun loadPlaylistFromIntent(): Boolean {
-        val uriList = intent.getStringArrayListExtra(EXTRA_PLAYLIST_URIS)
-        val titleList = intent.getStringArrayListExtra(EXTRA_PLAYLIST_TITLES)
-        if (uriList != null && titleList != null && uriList.size == titleList.size && uriList.isNotEmpty()) {
-            playlistEntries = uriList.mapIndexed { index, uri ->
-                PlaylistEntry(Uri.parse(uri), titleList.getOrNull(index) ?: "")
-            }
-            playlistIndex = intent.getIntExtra(EXTRA_PLAYLIST_INDEX, 0)
-                .coerceIn(0, playlistEntries.lastIndex)
-        } else {
-            val uriText = intent.getStringExtra(EXTRA_URI)
-            if (uriText != null) {
-                val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
-                playlistEntries = listOf(PlaylistEntry(Uri.parse(uriText), title))
-                playlistIndex = 0
+    private fun loadPlaylistFromIntent(sourceIntent: Intent): Boolean {
+        val entries: List<PlaylistEntry>
+        val startIndex: Int
+        try {
+            val playlistId = sourceIntent.getStringExtra(EXTRA_PLAYLIST_ID)
+            if (playlistId != null) {
+                val stored = ActivityListStore.loadPlaylist(this, playlistId)
+                if (stored.isNullOrEmpty()) {
+                    Toast.makeText(this, R.string.playlist_load_failed, Toast.LENGTH_SHORT).show()
+                    return false
+                }
+                entries = stored.map { (uri, title) -> PlaylistEntry(Uri.parse(uri), title) }
+                startIndex = sourceIntent.getIntExtra(EXTRA_PLAYLIST_INDEX, 0)
             } else {
-                val externalEntry = buildExternalViewEntry(intent) ?: return false
-                playlistEntries = listOf(externalEntry)
-                playlistIndex = 0
+                val uriList = sourceIntent.getStringArrayListExtra(EXTRA_PLAYLIST_URIS)
+                val titleList = sourceIntent.getStringArrayListExtra(EXTRA_PLAYLIST_TITLES)
+                if (!uriList.isNullOrEmpty() && titleList != null && uriList.size == titleList.size) {
+                    entries = uriList.mapIndexed { index, uri ->
+                        PlaylistEntry(Uri.parse(uri), titleList.getOrNull(index) ?: "")
+                    }
+                    startIndex = sourceIntent.getIntExtra(EXTRA_PLAYLIST_INDEX, 0)
+                    // Preserve playlists restored from versions that passed arrays in the intent.
+                    ActivityListStore.savePlaylist(this, entries.map { it.uri.toString() to it.title })?.let { id ->
+                        sourceIntent.putExtra(EXTRA_PLAYLIST_ID, id)
+                        sourceIntent.removeExtra(EXTRA_PLAYLIST_URIS)
+                        sourceIntent.removeExtra(EXTRA_PLAYLIST_TITLES)
+                    }
+                } else {
+                    val uriText = sourceIntent.getStringExtra(EXTRA_URI)
+                    entries = if (uriText != null) {
+                        listOf(PlaylistEntry(Uri.parse(uriText), sourceIntent.getStringExtra(EXTRA_TITLE) ?: ""))
+                    } else {
+                        listOf(buildExternalViewEntry(sourceIntent) ?: return false)
+                    }
+                    startIndex = 0
+                }
             }
+        } catch (error: RuntimeException) {
+            Log.w("PlayerActivity", "Failed to load playback intent", error)
+            Toast.makeText(this, R.string.playlist_load_failed, Toast.LENGTH_SHORT).show()
+            return false
         }
+        playlistEntries = entries
+        playlistIndex = startIndex.coerceIn(0, entries.lastIndex)
         videoUri = playlistEntries[playlistIndex].uri
         return true
     }
@@ -2384,6 +2438,7 @@ class PlayerActivity : BaseActivity() {
     companion object {
         const val EXTRA_URI = "extra_uri"
         const val EXTRA_TITLE = "extra_title"
+        const val EXTRA_PLAYLIST_ID = "extra_playlist_id"
         const val EXTRA_PLAYLIST_URIS = "extra_playlist_uris"
         const val EXTRA_PLAYLIST_TITLES = "extra_playlist_titles"
         const val EXTRA_PLAYLIST_INDEX = "extra_playlist_index"
@@ -2395,6 +2450,7 @@ class PlayerActivity : BaseActivity() {
         }
 
         private const val STATE_USER_ORIENTATION = "state_user_orientation"
+        private const val STATE_PLAYLIST_INDEX = "state_playlist_index"
         private const val SEEK_JUMP_MS = 10_000L
         private const val SCRUB_TOLERANCE_DP = 2.0
         private const val UI_UPDATE_INTERVAL_MS = 250L

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Parcelable
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -23,9 +24,11 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.nshell.nsplayer.R
 import com.nshell.nsplayer.ads.configureBannerAds
+import com.nshell.nsplayer.data.cache.ActivityListStore
 import com.nshell.nsplayer.data.repository.MediaStoreVideoRepository
 import com.nshell.nsplayer.data.repository.VideoQuery
 import com.nshell.nsplayer.data.repository.VideoQuerySource
+import com.nshell.nsplayer.ui.player.PlayerActivity
 import com.nshell.nsplayer.ui.settings.SettingsViewModel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -285,9 +288,16 @@ class MainActivity : BaseActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_RETURNING_FROM_PLAYER, returningFromPlayer)
-        val selectedKeys = adapter.getSelectedKeys()
+        val selectedKeys = pendingRestoredSelectionKeys ?: adapter.getSelectedKeys()
         if (selectedKeys.isNotEmpty()) {
-            outState.putStringArrayList(STATE_SELECTION_KEYS, selectedKeys)
+            val estimatedBytes = selectedKeys.sumOf { it.length.toLong() * 2 + 8 }
+            if (estimatedBytes <= MAX_INLINE_SELECTION_BYTES) {
+                outState.putStringArrayList(STATE_SELECTION_KEYS, selectedKeys)
+            } else {
+                ActivityListStore.saveSelection(this, selectedKeys)?.let { id ->
+                    outState.putString(STATE_SELECTION_ID, id)
+                }
+            }
         }
         list.layoutManager?.onSaveInstanceState()?.let { state ->
             outState.putParcelable(STATE_LIST_LAYOUT, state)
@@ -326,33 +336,44 @@ class MainActivity : BaseActivity() {
         val repository = MediaStoreVideoRepository()
         val mapper = VideoDisplayItemMapper(this)
         playlistExecutor.execute {
-            val collected = mutableListOf<DisplayItem>()
-            for (item in selected) {
-                when (item.type) {
-                    DisplayItem.Type.VIDEO -> {
-                        if (!item.contentUri.isNullOrEmpty()) {
-                            collected.add(item)
+            val collected = try {
+                val items = mutableListOf<DisplayItem>()
+                for (item in selected) {
+                    when (item.type) {
+                        DisplayItem.Type.VIDEO -> {
+                            if (!item.contentUri.isNullOrEmpty()) {
+                                items.add(item)
+                            }
+                        }
+                        DisplayItem.Type.FOLDER -> {
+                            val bucket = item.bucketId ?: continue
+                            items.addAll(
+                                mapper.map(repository.load(
+                                    VideoQuery(VideoQuerySource.Folder(bucket), queryOptions),
+                                    resolver
+                                ))
+                            )
+                        }
+                        DisplayItem.Type.HIERARCHY -> {
+                            val path = item.bucketId ?: continue
+                            items.addAll(
+                                mapper.map(repository.load(
+                                    VideoQuery(VideoQuerySource.HierarchyVideos(path), queryOptions),
+                                    resolver
+                                ))
+                            )
                         }
                     }
-                    DisplayItem.Type.FOLDER -> {
-                        val bucket = item.bucketId ?: continue
-                        collected.addAll(
-                            mapper.map(repository.load(
-                                VideoQuery(VideoQuerySource.Folder(bucket), queryOptions),
-                                resolver
-                            ))
-                        )
-                    }
-                    DisplayItem.Type.HIERARCHY -> {
-                        val path = item.bucketId ?: continue
-                        collected.addAll(
-                            mapper.map(repository.load(
-                                VideoQuery(VideoQuerySource.HierarchyVideos(path), queryOptions),
-                                resolver
-                            ))
-                        )
+                }
+                items
+            } catch (error: RuntimeException) {
+                Log.w("MainActivity", "Failed to load playlist", error)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, R.string.playlist_load_failed, Toast.LENGTH_SHORT).show()
                     }
                 }
+                return@execute
             }
             val unique = LinkedHashMap<String, DisplayItem>()
             for (item in collected) {
@@ -361,41 +382,29 @@ class MainActivity : BaseActivity() {
                     unique[uri] = item
                 }
             }
-            val playlist = unique.values.toList()
+            val playlist = unique.map { (uri, item) -> uri to item.title }
+            val playlistId = if (playlist.isNotEmpty()) {
+                ActivityListStore.savePlaylist(applicationContext, playlist)
+            } else {
+                null
+            }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (playlist.isEmpty()) {
                     Toast.makeText(this, getString(R.string.playlist_empty), Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
-                startPlaylist(playlist)
+                if (playlistId == null) {
+                    Toast.makeText(this, R.string.playlist_load_failed, Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                val intent = PlayerActivity.createLaunchIntent(this)
+                    .putExtra(PlayerActivity.EXTRA_PLAYLIST_ID, playlistId)
+                    .putExtra(PlayerActivity.EXTRA_PLAYLIST_INDEX, 0)
+                launchPlayer(intent)
                 selectionController.clearSelection()
             }
         }
-    }
-
-    private fun startPlaylist(items: List<DisplayItem>) {
-        val uris = ArrayList<String>(items.size)
-        val titles = ArrayList<String>(items.size)
-        items.forEach { item ->
-            val uri = item.contentUri ?: return@forEach
-            uris.add(uri)
-            titles.add(item.title)
-        }
-        if (uris.isEmpty()) {
-            Toast.makeText(this, getString(R.string.playlist_empty), Toast.LENGTH_SHORT).show()
-            return
-        }
-        val intent = com.nshell.nsplayer.ui.player.PlayerActivity.createLaunchIntent(this)
-        intent.putStringArrayListExtra(
-            com.nshell.nsplayer.ui.player.PlayerActivity.EXTRA_PLAYLIST_URIS,
-            uris
-        )
-        intent.putStringArrayListExtra(
-            com.nshell.nsplayer.ui.player.PlayerActivity.EXTRA_PLAYLIST_TITLES,
-            titles
-        )
-        intent.putExtra(com.nshell.nsplayer.ui.player.PlayerActivity.EXTRA_PLAYLIST_INDEX, 0)
-        launchPlayer(intent)
     }
 
     companion object {
@@ -404,6 +413,8 @@ class MainActivity : BaseActivity() {
         internal const val VOLUME_PREFIX = "volume:"
         private const val STATE_RETURNING_FROM_PLAYER = "state_returning_from_player"
         private const val STATE_SELECTION_KEYS = "state_selection_keys"
+        private const val STATE_SELECTION_ID = "state_selection_id"
+        private const val MAX_INLINE_SELECTION_BYTES = 32 * 1024L
         private const val STATE_LIST_LAYOUT = "state_list_layout"
     }
 
@@ -411,7 +422,9 @@ class MainActivity : BaseActivity() {
         if (savedInstanceState == null) {
             return
         }
-        pendingRestoredSelectionKeys = savedInstanceState.getStringArrayList(STATE_SELECTION_KEYS)
+        pendingRestoredSelectionKeys = savedInstanceState.getString(STATE_SELECTION_ID)?.let { id ->
+            ActivityListStore.loadSelection(this, id)
+        } ?: savedInstanceState.getStringArrayList(STATE_SELECTION_KEYS)
         @Suppress("DEPRECATION")
         val layoutState = savedInstanceState.getParcelable<Parcelable>(STATE_LIST_LAYOUT)
         pendingListLayoutState = layoutState
